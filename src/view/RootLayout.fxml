@@ -335,6 +335,11 @@
                                                                         <Tooltip text="Смещение Position_X в метрах (добавляется к x_m_pool)" />
                                                                     </tooltip>
                                                                 </TextField>
+                                                                <CheckBox fx:id="holdAtSplitMarkCheckBox" mnemonicParsing="false" text="ФИКСАЦИЯ ОТСЕЧКИ">
+                                                                    <tooltip>
+                                                                        <Tooltip text="Дистанция замирает на стенке 25, 50, 75… м, только если пловец шёл к ней, а не стоял у 0. После сплита снова считаем по TCP." />
+                                                                    </tooltip>
+                                                                </CheckBox>
                                                                 <CheckBox fx:id="coordinateLogToFileCheckBox" mnemonicParsing="false" text="ЛОГ КООРДИНАТ">
                                                                     <tooltip>
                                                                         <Tooltip text="Писать TCP и ORAD координаты в файл coordinates-*.log рядом с приложением" />

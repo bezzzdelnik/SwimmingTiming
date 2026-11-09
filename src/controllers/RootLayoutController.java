@@ -120,6 +120,21 @@ public class RootLayoutController {
     private final boolean[] hasLastTcpXmPoolForOrad = new boolean[LANES_COUNT];
     private final String[] lastDirection = new String[LANES_COUNT];
     private final int[] displayedRanks = new int[LANES_COUNT];
+    /** Режим: у отсечки дистанция дорожки стоит, пока не придёт сплит. */
+    private volatile boolean holdAtSplitMarkEnabled = false;
+    private final boolean[] splitMarkHeld = new boolean[LANES_COUNT];
+    private final int[] splitMarkHeldSplits = new int[LANES_COUNT];
+    private final double[] splitMarkHeldDistance = new double[LANES_COUNT];
+    private final double[] splitMarkPrevSeg = new double[LANES_COUNT];
+    private final boolean[] splitMarkHasPrev = new boolean[LANES_COUNT];
+    private final boolean[] splitMarkSeenAway = new boolean[LANES_COUNT];
+    private final int[] splitMarkTrackedSplits = new int[LANES_COUNT];
+    private final int[] splitMarkApproachSteps = new int[LANES_COUNT];
+    private static final double SPLIT_MARK_AWAY_M = 1.0;
+    private static final double SPLIT_MARK_MIN_STEP_M = 0.02;
+    private static final double SPLIT_MARK_MAX_STEP_M = 1.2;
+    private static final double SPLIT_MARK_REACH_M = 0.20;
+    private static final int SPLIT_MARK_STABLE_STEPS = 3;
 
     private final double[] lastExportedDistance = new double[LANES_COUNT];
     private final boolean[] hasExportedDistance = new boolean[LANES_COUNT];
@@ -272,6 +287,8 @@ public class RootLayoutController {
     @FXML private ComboBox<String> oradPosXModeComboBox;
     /** Писать лог TCP/ORAD координат в файл рядом с приложением. */
     @FXML private CheckBox coordinateLogToFileCheckBox;
+    /** Держать дистанцию на отсечке, пока по дорожке не придёт сплит. */
+    @FXML private CheckBox holdAtSplitMarkCheckBox;
 
     private OradController oradConnectionController;
 
@@ -554,6 +571,22 @@ public class RootLayoutController {
                 String newMode = uiLabelToPosXMode(n);
                 setProperties("oradPositionXMode", newMode);
                 startPlaceSwimmingPosExportScheduler();
+            });
+        }
+        holdAtSplitMarkEnabled = Boolean.parseBoolean(
+                properties.getProperty("holdAtSplitMark", "false"));
+        if (holdAtSplitMarkCheckBox != null) {
+            holdAtSplitMarkCheckBox.setSelected(holdAtSplitMarkEnabled);
+            holdAtSplitMarkCheckBox.selectedProperty().addListener((o, p, n) -> {
+                holdAtSplitMarkEnabled = Boolean.TRUE.equals(n);
+                setProperties("holdAtSplitMark", String.valueOf(holdAtSplitMarkEnabled));
+                if (!holdAtSplitMarkEnabled) {
+                    synchronized (splitsStateLock) {
+                        for (int lane = 0; lane < LANES_COUNT; lane++) {
+                            clearSplitMarkHold(lane);
+                        }
+                    }
+                }
             });
         }
         if (coordinateLogToFileCheckBox != null) {
@@ -1801,8 +1834,9 @@ public class RootLayoutController {
         return n;
     }
 
+    /** Зеркало метров и места только на дистанции 50 м в бассейне 50 м. В бассейне 25 м все дистанции считаются одинаково. */
     private boolean isDistanceDisplayInverted() {
-        return distance == 50;
+        return distance == 50 && swimPoolSize == 50;
     }
 
     /** Стрелки left/right переворачиваются только на дистанции 50 м в бассейне 50 м. */
@@ -1819,6 +1853,84 @@ public class RootLayoutController {
             return clamped;
         }
         return distance - clamped;
+    }
+
+    /**
+     * У отсечки замираем, только если координата на этом отрезке сначала была
+     * минимум в метре от стенки и несколько кадров шла к ней.
+     * Стояние у 0 отсечкой не считается: на чётном отрезке 0 — старт, не стенка,
+     * на нечётном 0 — стенка, но без подхода к ней фиксации нет.
+     */
+    private double applySplitMarkHold(int lane, int passedSplits, double total, double segPos) {
+        if (!holdAtSplitMarkEnabled || swimPoolSize <= 0) {
+            clearSplitMarkHold(lane);
+            return total;
+        }
+        double segLen = swimPoolSize;
+        double cutoff = Math.min(distance, (passedSplits + 1) * segLen);
+        if (splitMarkHeld[lane]) {
+            if (passedSplits > splitMarkHeldSplits[lane]) {
+                splitMarkHeld[lane] = false;
+                resetSplitMarkApproach(lane);
+            } else {
+                return splitMarkHeldDistance[lane];
+            }
+        }
+        if (splitMarkHasPrev[lane] && splitMarkTrackedSplits[lane] != passedSplits) {
+            resetSplitMarkApproach(lane);
+        }
+        splitMarkTrackedSplits[lane] = passedSplits;
+
+        boolean toFarWall = passedSplits % 2 == 0;
+        boolean awayFromWall = toFarWall
+                ? segPos <= segLen - SPLIT_MARK_AWAY_M
+                : segPos >= SPLIT_MARK_AWAY_M;
+        if (awayFromWall) {
+            splitMarkSeenAway[lane] = true;
+        }
+
+        boolean movingToward = false;
+        if (splitMarkHasPrev[lane]) {
+            double delta = segPos - splitMarkPrevSeg[lane];
+            double towardStep = toFarWall ? delta : -delta;
+            movingToward = towardStep >= SPLIT_MARK_MIN_STEP_M && towardStep <= SPLIT_MARK_MAX_STEP_M;
+            if (towardStep < -0.05) {
+                splitMarkApproachSteps[lane] = 0;
+            }
+        }
+        if (movingToward && splitMarkSeenAway[lane]) {
+            splitMarkApproachSteps[lane]++;
+        }
+        splitMarkPrevSeg[lane] = segPos;
+        splitMarkHasPrev[lane] = true;
+
+        boolean reached = toFarWall
+                ? segLen - segPos <= SPLIT_MARK_REACH_M
+                : segPos <= SPLIT_MARK_REACH_M;
+        if (splitMarkSeenAway[lane]
+                && splitMarkApproachSteps[lane] >= SPLIT_MARK_STABLE_STEPS
+                && reached) {
+            splitMarkHeld[lane] = true;
+            splitMarkHeldSplits[lane] = passedSplits;
+            splitMarkHeldDistance[lane] = cutoff;
+            return cutoff;
+        }
+        return total;
+    }
+
+    private void resetSplitMarkApproach(int lane) {
+        splitMarkApproachSteps[lane] = 0;
+        splitMarkHasPrev[lane] = false;
+        splitMarkSeenAway[lane] = false;
+        splitMarkPrevSeg[lane] = 0;
+    }
+
+    private void clearSplitMarkHold(int lane) {
+        splitMarkHeld[lane] = false;
+        splitMarkHeldSplits[lane] = 0;
+        splitMarkHeldDistance[lane] = 0;
+        splitMarkTrackedSplits[lane] = 0;
+        resetSplitMarkApproach(lane);
     }
 
     private String toDisplayedDirection(String direction) {
@@ -2338,7 +2450,7 @@ public class RootLayoutController {
                 double total = (passedSplits % 2 == 0) ? (base + segPos) : (base + (segLen - segPos));
 
                 total = Math.max(0, Math.min(distance, total)); // avoid overshoot outside selected race distance
-                lastTotalDistance[lane] = total;
+                lastTotalDistance[lane] = applySplitMarkHold(lane, passedSplits, total, segPos);
             }
 
             int[] newRanks = computeRanksByTotalDistance();
@@ -2743,6 +2855,7 @@ public class RootLayoutController {
                 lastTcpXmPoolForOrad[lane] = 0;
                 hasLastTcpXmPoolForOrad[lane] = false;
                 lastDirection[lane] = null;
+                clearSplitMarkHold(lane);
                 smoothSegReady[lane] = false;
                 smoothPoolReady[lane] = false;
                 smoothSegVel[lane] = 0;
@@ -2984,6 +3097,7 @@ public class RootLayoutController {
         properties.setProperty("oradPosXOffsetEnabled", "false");
         properties.setProperty("oradPosXOffset", "0");
         properties.setProperty("coordinateLogToFile", "false");
+        properties.setProperty("holdAtSplitMark", "false");
     }
 
     private void applyLoadedPropertiesToUi() {
