@@ -200,6 +200,7 @@ public class DataReader {
                     int splitCount  = participants.get(lane).getSplitCount();
                     if (participants.get(lane).getSplits().get(splitCount).getSpl().equals("")) {
                         participants.get(lane).getSplits().get(splitCount).setSpl(time);
+                        rootLayoutController.notifyFirstSplitAfterTimerStart();
 
                         if (splitCount < participants.get(lane).getSplits().size() - 1) {
                             participants.get(lane).setSplitCount(splitCount+1);

@@ -130,10 +130,14 @@ public class RootLayoutController {
     private final boolean[] splitMarkSeenAway = new boolean[LANES_COUNT];
     private final int[] splitMarkTrackedSplits = new int[LANES_COUNT];
     private final int[] splitMarkApproachSteps = new int[LANES_COUNT];
+    private final long[] splitMarkArrival = new long[LANES_COUNT];
+    private long splitMarkArrivalSeq = 0;
     private static final double SPLIT_MARK_AWAY_M = 1.0;
     private static final double SPLIT_MARK_MIN_STEP_M = 0.02;
     private static final double SPLIT_MARK_MAX_STEP_M = 1.2;
     private static final double SPLIT_MARK_REACH_M = 0.20;
+    private static final double SPLIT_MARK_UNLOCK_M = 0.05;
+    private static final double SPLIT_MARK_BELOW_WALL_M = 0.01;
     private static final int SPLIT_MARK_STABLE_STEPS = 3;
 
     private final double[] lastExportedDistance = new double[LANES_COUNT];
@@ -142,6 +146,10 @@ public class RootLayoutController {
 
     private long lastRankUpdateTs = 0;
     private boolean oradNumbersModeSentForStartWindow = false;
+    /** Таймер забега уже пошёл (значение больше 0). */
+    private volatile boolean raceTimerStarted = false;
+    /** _numbers_mode = 1 уже отправлен по первому сплиту этого старта. */
+    private volatile boolean numbersModeSentOnFirstSplit = false;
 
     /** Экспорт топ-4 на Place_swimming: обновляется по TCP, без debounce рангов. */
     private volatile boolean leadersPlaceSwimmingTracking = false;
@@ -1068,6 +1076,12 @@ public class RootLayoutController {
         }
         try {
             double timer = Double.parseDouble(timerText.trim().replace(',', '.'));
+            if (timer > 0) {
+                raceTimerStarted = true;
+            } else {
+                raceTimerStarted = false;
+                numbersModeSentOnFirstSplit = false;
+            }
             if (timer >= ORAD_NUMBERS_MODE_TIMER_MIN && timer <= ORAD_NUMBERS_MODE_TIMER_MAX) {
                 sendOradNumbersModeForStartWindow();
             } else {
@@ -1075,6 +1089,15 @@ public class RootLayoutController {
             }
         } catch (NumberFormatException ignored) {
         }
+    }
+
+    /** Первый сплит после старта таймера включает тот же режим цифр, что и окно 15…55 с. */
+    public void notifyFirstSplitAfterTimerStart() {
+        if (!raceTimerStarted || numbersModeSentOnFirstSplit || controller == null) {
+            return;
+        }
+        numbersModeSentOnFirstSplit = true;
+        controller.sendSetExport(RE_SCENE, RE_NUMBERS_MODE, "1");
     }
 
     private void sendOradNumbersModeForStartWindow() {
@@ -1515,22 +1538,36 @@ public class RootLayoutController {
         tracksTcpBroadcastExecutor = null;
     }
 
-    /** Rank 1 = leader (max distance); ties broken by lower lane index. */
+    /** Rank 1 = лидер. На кромке место остаётся у тех, кто дошёл раньше. */
     private int[] computeRanksByTotalDistance() {
         Integer[] idx = new Integer[LANES_COUNT];
         for (int lane = 0; lane < LANES_COUNT; lane++) idx[lane] = lane;
-        Arrays.sort(idx, (a, b) -> {
-            int cmp = Double.compare(
-                    toDisplayedDistance(lastTotalDistance[b]),
-                    toDisplayedDistance(lastTotalDistance[a]));
-            if (cmp != 0) return cmp;
-            return Integer.compare(a, b);
-        });
+        Arrays.sort(idx, this::compareLanePlace);
         int[] ranks = new int[LANES_COUNT];
         for (int rank = 1; rank <= LANES_COUNT; rank++) {
             ranks[idx[rank - 1]] = rank;
         }
         return ranks;
+    }
+
+    /** Выше тот, кто прошёл больше. На одной кромке — кто зафиксировался раньше. */
+    private int compareLanePlace(int a, int b) {
+        int cmp = Double.compare(
+                toDisplayedDistance(lastTotalDistance[b]),
+                toDisplayedDistance(lastTotalDistance[a]));
+        if (cmp != 0) {
+            return cmp;
+        }
+        if (splitMarkHeld[a] && splitMarkHeld[b]) {
+            return Long.compare(splitMarkArrival[a], splitMarkArrival[b]);
+        }
+        if (splitMarkHeld[a]) {
+            return -1;
+        }
+        if (splitMarkHeld[b]) {
+            return 1;
+        }
+        return Integer.compare(a, b);
     }
 
     private static String plashGroupSuffix(int laneZeroBased) {
@@ -1869,8 +1906,11 @@ public class RootLayoutController {
         double segLen = swimPoolSize;
         double cutoff = Math.min(distance, (passedSplits + 1) * segLen);
         if (splitMarkHeld[lane]) {
-            if (passedSplits > splitMarkHeldSplits[lane]) {
+            boolean splitArrived = passedSplits > splitMarkHeldSplits[lane];
+            boolean progressed = total > splitMarkHeldDistance[lane] + SPLIT_MARK_UNLOCK_M;
+            if (splitArrived && progressed) {
                 splitMarkHeld[lane] = false;
+                splitMarkArrival[lane] = 0;
                 resetSplitMarkApproach(lane);
             } else {
                 return splitMarkHeldDistance[lane];
@@ -1910,10 +1950,16 @@ public class RootLayoutController {
         if (splitMarkSeenAway[lane]
                 && splitMarkApproachSteps[lane] >= SPLIT_MARK_STABLE_STEPS
                 && reached) {
+            if (!splitMarkHeld[lane]) {
+                splitMarkArrival[lane] = ++splitMarkArrivalSeq;
+            }
             splitMarkHeld[lane] = true;
             splitMarkHeldSplits[lane] = passedSplits;
             splitMarkHeldDistance[lane] = cutoff;
             return cutoff;
+        }
+        if (cutoff > 0 && total >= cutoff) {
+            return Math.max(0, cutoff - SPLIT_MARK_BELOW_WALL_M);
         }
         return total;
     }
@@ -1929,6 +1975,7 @@ public class RootLayoutController {
         splitMarkHeld[lane] = false;
         splitMarkHeldSplits[lane] = 0;
         splitMarkHeldDistance[lane] = 0;
+        splitMarkArrival[lane] = 0;
         splitMarkTrackedSplits[lane] = 0;
         resetSplitMarkApproach(lane);
     }
@@ -1973,21 +2020,13 @@ public class RootLayoutController {
         return reverseLanes ? (LANES_COUNT - 1 - srcLane) : srcLane;
     }
 
-    /** Топ-4 по пройденной дистанции; при равенстве — меньший индекс дорожки выше. */
+    /** Топ-4 для ORAD: та же очередь, что и места в TCP. На кромке раньше пришедший выше. */
     private int[] computeTopFourLanesByDistanceLocked() {
         Integer[] idx = new Integer[LANES_COUNT];
         for (int lane = 0; lane < LANES_COUNT; lane++) {
             idx[lane] = lane;
         }
-        Arrays.sort(idx, (a, b) -> {
-            int cmp = Double.compare(
-                    toDisplayedDistance(lastTotalDistance[b]),
-                    toDisplayedDistance(lastTotalDistance[a]));
-            if (cmp != 0) {
-                return cmp;
-            }
-            return Integer.compare(a, b);
-        });
+        Arrays.sort(idx, this::compareLanePlace);
         return new int[]{idx[0], idx[1], idx[2], idx[3]};
     }
 

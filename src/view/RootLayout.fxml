@@ -337,7 +337,7 @@
                                                                 </TextField>
                                                                 <CheckBox fx:id="holdAtSplitMarkCheckBox" mnemonicParsing="false" text="ФИКСАЦИЯ ОТСЕЧКИ">
                                                                     <tooltip>
-                                                                        <Tooltip text="Дистанция замирает на стенке 25, 50, 75… м, только если пловец шёл к ней, а не стоял у 0. После сплита снова считаем по TCP." />
+                                                                        <Tooltip text="Кто стабильно дошёл до стенки 25, 50, 75… м, закрепляет место. Тот, кто ещё не доплыл, это место не получает. После сплита и новой дистанции место считается заново." />
                                                                     </tooltip>
                                                                 </CheckBox>
                                                                 <CheckBox fx:id="coordinateLogToFileCheckBox" mnemonicParsing="false" text="ЛОГ КООРДИНАТ">
